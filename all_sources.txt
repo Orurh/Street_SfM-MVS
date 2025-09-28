@@ -1,0 +1,667 @@
+===== ./include/Matching.h =====
+#pragma once
+#include <opencv2/core.hpp>
+#include <vector>
+#include "Features.h"
+
+
+struct MatchPair {
+std::vector<cv::DMatch> good; // filtered matches
+std::vector<cv::Point2f> pts1, pts2; // aligned points
+};
+
+
+MatchPair MatchAndFilter(const Features& F1, const Features& F2);
+
+
+// ================================================
+// src/Matching.cc
+// ================================================
+#include "Matching.h"
+#include <opencv2/features2d.hpp>
+
+
+MatchPair MatchAndFilter(const Features& F1, const Features& F2) {
+MatchPair M;
+if (F1.desc.empty() || F2.desc.empty()) return M;
+
+
+const bool is_float = (F1.desc.type() == CV_32F);
+int normType = is_float ? cv::NORM_L2 : cv::NORM_HAMMING;
+cv::BFMatcher matcher(normType, /*crossCheck=*/false);
+std::vector<std::vector<cv::DMatch>> knn;
+matcher.knnMatch(F1.desc, F2.desc, knn, 2);
+
+
+// Lowe ratio test
+const float ratio = 0.75f;
+for (auto& v : knn) {
+if (v.size() < 2) continue;
+if (v[0].distance < ratio * v[1].distance) M.good.push_back(v[0]);
+}
+
+
+M.pts1.reserve(M.good.size()); M.pts2.reserve(M.good.size());
+for (auto& m : M.good) {
+M.pts1.push_back(F1.kps[m.queryIdx].pt);
+M.pts2.push_back(F2.kps[m.trainIdx].pt);
+}
+return M;
+}
+===== ./include/Intrinsics.h =====
+#pragma once
+#include <opencv2/core.hpp>
+#include <string>
+
+
+struct Intrinsics {
+cv::Mat K; // 3x3
+cv::Mat dist; // k1,k2,p1,p2,k3 (optional)
+};
+
+
+Intrinsics LoadIntrinsicsYAML(const std::string& path);
+===== ./include/Triangulation.cc =====
+#include "Triangulation.h"
+#include <opencv2/calib3d.hpp>
+
+
+std::vector<CloudPoint> Triangulate(const std::vector<cv::Point2f>& pts1,
+const std::vector<cv::Point2f>& pts2,
+const cv::Mat& K,
+const cv::Mat& R, const cv::Mat& t) {
+// Projection matrices P1=[I|0], P2=[R|t] in camera-1 frame
+cv::Mat P1 = K * (cv::Mat_<double>(3,4) << 1,0,0,0, 0,1,0,0, 0,0,1,0);
+cv::Mat Rt; cv::hconcat(R, t, Rt);
+cv::Mat P2 = K * Rt;
+
+
+cv::Mat pts4d;
+cv::triangulatePoints(P1, P2, pts1, pts2, pts4d);
+
+
+std::vector<CloudPoint> cloud; cloud.reserve(pts4d.cols);
+for (int i=0;i<pts4d.cols;++i) {
+cv::Mat x = pts4d.col(i);
+x /= x.at<double>(3);
+CloudPoint c; c.p = cv::Point3f((float)x.at<double>(0), (float)x.at<double>(1), (float)x.at<double>(2));
+// simple cheirality check: positive depth in both cameras
+cv::Mat X = (cv::Mat_<double>(4,1) << x.at<double>(0), x.at<double>(1), x.at<double>(2), 1.0);
+cv::Mat x1 = P1 * X; cv::Mat x2 = P2 * X;
+c.good = (x1.at<double>(2) > 0 && x2.at<double>(2) > 0);
+cloud.push_back(c);
+}
+return cloud;
+}
+===== ./include/BA.cc =====
+#include "BA.h"
+#include <ceres/ceres.h>
+#include <ceres/rotation.h>
+
+
+struct ReprojError {
+ReprojError(double u, double v, const double* K) : u(u), v(v) {
+fx=K[0]; fy=K[4]; cx=K[2]; cy=K[5];
+}
+template<typename T>
+bool operator()(const T* const rvec, const T* const tvec, const T* const X, T* residuals) const {
+// rotate point
+T p[3]; ceres::AngleAxisRotatePoint(rvec, X, p);
+p[0] += tvec[0]; p[1] += tvec[1]; p[2] += tvec[2];
+T xp = p[0] / p[2];
+T yp = p[1] / p[2];
+T uhat = T(fx)*xp + T(cx);
+T vhat = T(fy)*yp + T(cy);
+residuals[0] = uhat - T(u);
+residuals[1] = vhat - T(v);
+return true;
+}
+double u,v; double fx,fy,cx,cy;
+};
+
+
+void TwoViewBundleAdjust(cv::Mat& R, cv::Mat& t,
+std::vector<CloudPoint>& points,
+const std::vector<cv::Point2f>& pts1,
+const std::vector<cv::Point2f>& pts2,
+const cv::Mat& K) {
+// parameterization: rvec axis-angle for cam2 (cam1 fixed at identity)
+cv::Mat rvec; cv::Rodrigues(R, rvec);
+double r[3] = { rvec.at<double>(0), rvec.at<double>(1), rvec.at<double>(2) };
+double tt[3] = { t.at<double>(0), t.at<double>(1), t.at<double>(2) };
+
+
+double Kin[9] = { K.at<double>(0,0),0,K.at<double>(0,2), 0,K.at<double>(1,1),K.at<double>(1,2), 0,0,1 };
+
+
+ceres::Problem problem;
+auto loss = new ceres::HuberLoss(1.0);
+
+
+for (size_t i=0;i<points.size();++i) {
+if (!points[i].good) continue;
+double* X = new double[3]{ points[i].p.x, points[i].p.y, points[i].p.z };
+// obs in cam1
+problem.AddResidualBlock(
+new ceres::AutoDiffCostFunction<ReprojError,2,3,3,3>(
+new ReprojError(pts1[i].x, pts1[i].y, Kin)),
+loss, /*rvec=*/(double[3]){0,0,0}, /*tvec=*/(double[3]){0,0,0}, X);
+// obs in cam2
+problem.AddResidualBlock(
+new ceres::AutoDiffCostFunction<ReprojError,2,3,3,3>(
+new ReprojError(pts2[i].x, pts2[i].y, Kin)),
+loss, r, tt, X);
+// Keep pointer to write back later
+// A tiny trick: use parameter blocks so Ceres owns memory
+problem.AddParameterBlock(X,3);
+}
+
+
+problem.AddParameterBlock(r,3);
+problem.AddParameterBlock(tt,3);
+
+
+ceres::Solver::Options opts; opts.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
+ceres::Solver::Summary sum; ceres::Solve(opts, &problem, &sum);
+
+
+// write back
+cv::Mat rvec_new = (cv::Mat_<double>(3,1) << r[0], r[1], r[2]);
+cv::Rodrigues(rvec_new, R);
+t = (cv::Mat_<double>(3,1) << tt[0], tt[1], tt[2]);
+}
+===== ./include/Features.cc =====
+#include "Features.h"
+#include <opencv2/imgproc.hpp>
+#include <opencv2/features2d.hpp>
+#ifdef HAVE_OPENCV_CUDAFEATURES2D
+#include <opencv2/cudafeatures2d.hpp>
+#include <opencv2/cudaarithm.hpp>
+#endif
+
+
+Features DetectAndDescribe(const cv::Mat& img_gray, bool use_cuda) {
+Features F;
+if (img_gray.empty()) return F;
+
+
+#ifdef HAVE_OPENCV_CUDAFEATURES2D
+if (use_cuda) {
+// ORB (CUDA)
+auto orb = cv::cuda::ORB::create(4000);
+cv::cuda::GpuMat d_img(img_gray);
+cv::cuda::GpuMat d_kps, d_desc;
+std::vector<cv::KeyPoint> kps;
+orb->detectAndComputeAsync(d_img, cv::noArray(), d_kps, d_desc);
+orb->convert(d_kps, kps);
+cv::Mat desc; d_desc.download(desc);
+F.kps = std::move(kps); F.desc = std::move(desc);
+return F;
+}
+#endif
+// CPU SIFT as default (better for SfM)
+auto sift = cv::SIFT::create(4000);
+sift->detectAndCompute(img_gray, cv::noArray(), F.kps, F.desc);
+return F;
+}
+===== ./include/Intrinsics.cc =====
+#include "Intrinsics.h"
+#include <opencv2/core.hpp>
+
+
+Intrinsics LoadIntrinsicsYAML(const std::string& path) {
+cv::FileStorage fs(path, cv::FileStorage::READ);
+Intrinsics I;
+if (fs.isOpened()) {
+fs["K"] >> I.K;
+fs["dist"] >> I.dist; // optional
+}
+if (I.K.empty()) {
+throw std::runtime_error("Intrinsics YAML must contain matrix K (3x3)");
+}
+if (I.dist.empty()) I.dist = cv::Mat::zeros(1,5, CV_64F);
+return I;
+}
+===== ./include/Pose.h =====
+#pragma once
+#include <opencv2/core.hpp>
+#include <vector>
+
+
+struct PoseRT {
+cv::Mat R; // 3x3
+cv::Mat t; // 3x1
+std::vector<unsigned char> inliers; // mask
+};
+
+
+PoseRT EstimateTwoViewPose(const std::vector<cv::Point2f>& pts1,
+const std::vector<cv::Point2f>& pts2,
+const cv::Mat& K);
+===== ./include/main_two_view.cc =====
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
+#include <iostream>
+#include "Intrinsics.h"
+#include "Features.h"
+#include "Matching.h"
+#include "Pose.h"
+#include "Triangulation.h"
+#include "BA.h"
+#include "Io.h"
+
+
+int main(int argc, char** argv) {
+if (argc < 5) {
+std::cerr << "Usage: two_view intrinsics.yaml img0.jpg img1.jpg out.ply [use_cuda(0/1)]\n";
+return 1;
+}
+const std::string intr = argv[1];
+const std::string img0 = argv[2];
+const std::string img1 = argv[3];
+const std::string outply = argv[4];
+const bool use_cuda = (argc>5 && std::stoi(argv[5])!=0);
+
+
+auto I = LoadIntrinsicsYAML(intr);
+
+
+cv::Mat I0 = cv::imread(img0, cv::IMREAD_GRAYSCALE);
+cv::Mat I1 = cv::imread(img1, cv::IMREAD_GRAYSCALE);
+if (I0.empty() || I1.empty()) { std::cerr << "Failed to read images\n"; return 1; }
+
+
+// 1) Features
+auto F0 = DetectAndDescribe(I0, use_cuda);
+auto F1 = DetectAndDescribe(I1, use_cuda);
+std::cout << "kps0=" << F0.kps.size() << ", kps1=" << F1.kps.size() << "\n";
+
+
+// 2) Matching
+auto M = MatchAndFilter(F0, F1);
+std::cout << "matches after ratio=" << M.good.size() << "\n";
+
+
+// 3) Pose estimation
+auto P = EstimateTwoViewPose(M.pts1, M.pts2, I.K);
+std::cout << "inliers=" << std::count(P.inliers.begin(), P.inliers.end(), 1) << "\n";
+
+
+// filter inliers
+std::vector<cv::Point2f> in1, in2; in1.reserve(M.pts1.size()); in2.reserve(M.pts2.size());
+for (size_t i=0;i<P.inliers.size();++i) if (P.inliers[i]) { in1.push_back(M.pts1[i]); in2.push_back(M.pts2[i]); }
+
+
+// 4) Triangulate
+auto cloud = Triangulate(in1, in2, I.K, P.R, P.t);
+std::cout << "triangulated=" << cloud.size() << " points\n";
+
+
+// 5) BA refine (optional but recommended)
+TwoViewBundleAdjust(P.R, P.t, cloud, in1, in2, I.K);
+
+
+SavePLY(outply, cloud);
+std::cout << "Saved: " << outply << "\n";
+return 0;
+}
+===== ./include/Triangulation.h =====
+#pragma once
+#include <opencv2/core.hpp>
+#include <vector>
+
+
+struct CloudPoint {
+cv::Point3f p;
+bool good{true};
+};
+
+
+std::vector<CloudPoint> Triangulate(const std::vector<cv::Point2f>& pts1,
+const std::vector<cv::Point2f>& pts2,
+const cv::Mat& K,
+const cv::Mat& R, const cv::Mat& t);
+===== ./include/Features.h =====
+#pragma once
+#include <opencv2/core.hpp>
+#include <vector>
+
+
+struct Features {
+std::vector<cv::KeyPoint> kps;
+cv::Mat desc; // NxD
+};
+
+
+Features DetectAndDescribe(const cv::Mat& img_gray, bool use_cuda=false);
+===== ./include/BA.h =====
+#pragma once
+#include <opencv2/core.hpp>
+#include <vector>
+#include "Triangulation.h"
+
+
+// Minimal BA stub (two-view: fix first cam as identity, refine R,t + 3D points)
+void TwoViewBundleAdjust(cv::Mat& R, cv::Mat& t,
+std::vector<CloudPoint>& points,
+const std::vector<cv::Point2f>& pts1,
+const std::vector<cv::Point2f>& pts2,
+const cv::Mat& K);
+===== ./include/Io.h =====
+#pragma once
+#include <vector>
+#include <string>
+#include "Triangulation.h"
+
+
+void SavePLY(const std::string& path, const std::vector<CloudPoint>& pts);
+===== ./include/Pose.cc =====
+#include "Pose.h"
+#include <opencv2/calib3d.hpp>
+
+
+PoseRT EstimateTwoViewPose(const std::vector<cv::Point2f>& pts1,
+const std::vector<cv::Point2f>& pts2,
+const cv::Mat& K) {
+PoseRT P;
+if (pts1.size() < 8 || pts2.size() < 8) return P;
+
+
+cv::Mat E, mask;
+E = cv::findEssentialMat(pts1, pts2, K, cv::RANSAC, 0.999, 1.0, mask);
+if (E.empty()) return P;
+
+
+cv::Mat R, t;
+int inl = cv::recoverPose(E, pts1, pts2, K, R, t, mask);
+P.R = R; P.t = t; P.inliers.assign(mask.begin<uchar>(), mask.end<uchar>());
+return P;
+}
+===== ./include/Io.cc =====
+#include "Io.h"
+#include <fstream>
+
+
+void SavePLY(const std::string& path, const std::vector<CloudPoint>& pts) {
+std::ofstream os(path);
+if (!os) return;
+size_t n=0; for (auto& p: pts) if (p.good) ++n;
+os << "ply\nformat ascii 1.0\n";
+os << "element vertex " << n << "\n";
+os << "property float x\nproperty float y\nproperty float z\nend_header\n";
+for (auto& c: pts) if (c.good) os << c.p.x << ' ' << c.p.y << ' ' << c.p.z << '\n';
+}
+===== ./.clangd =====
+CompileFlags:
+  Add: [
+    "-I/usr/include/x86_64-linux-gnu/qt6",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtCore",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtWidgets",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtGui",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtNetwork",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtOpenGL",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtOpenGLWidgets",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtTest",
+    "-I/usr/include/opencv4",
+    "-DQT_CORE_LIB",
+    "-DQT_WIDGETS_LIB",
+    "-DQT_GUI_LIB",
+    "-DQT_NETWORK_LIB",
+    "-DQT_OPENGL_LIB",
+    "-DQT_OPENGL_WIDGETS_LIB"
+  ]
+
+===== ./.clang-format =====
+# Google C/C++ Code Style settings
+# https://clang.llvm.org/docs/ClangFormatStyleOptions.html
+# Author: Kehan Xue, kehan.xue (at) gmail.com
+
+Language: Cpp
+BasedOnStyle: Google
+AccessModifierOffset: -1
+AlignAfterOpenBracket: Align
+AlignConsecutiveAssignments: None
+AlignOperands: Align
+AllowAllArgumentsOnNextLine: true
+AllowAllConstructorInitializersOnNextLine: true
+AllowAllParametersOfDeclarationOnNextLine: false
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never  # To avoid conflict, set this "Never" and each "if statement" should include brace when coding
+AllowShortLambdasOnASingleLine: Inline
+AllowShortLoopsOnASingleLine: false
+AlwaysBreakAfterReturnType: None
+AlwaysBreakTemplateDeclarations: Yes
+BinPackArguments: true
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterCaseLabel: false
+  AfterClass: false
+  AfterStruct: false
+  AfterControlStatement: Never
+  AfterEnum: false
+  AfterFunction: false
+  AfterNamespace: false
+  AfterUnion: false
+  AfterExternBlock: false
+  BeforeCatch: false
+  BeforeElse: false
+  BeforeLambdaBody: false
+  IndentBraces: false
+  SplitEmptyFunction: false
+  SplitEmptyRecord: false
+  SplitEmptyNamespace: false
+BreakBeforeBinaryOperators: None
+BreakBeforeTernaryOperators: true
+BreakConstructorInitializers: BeforeColon
+BreakInheritanceList: BeforeColon
+ColumnLimit: 100
+CompactNamespaces: false
+ContinuationIndentWidth: 4
+Cpp11BracedListStyle: true
+DerivePointerAlignment: false  # Make sure the * or & align on the left
+EmptyLineBeforeAccessModifier: LogicalBlock
+FixNamespaceComments: true
+IncludeBlocks: Preserve
+IndentCaseLabels: true
+IndentPPDirectives: None
+IndentWidth: 2
+KeepEmptyLinesAtTheStartOfBlocks: true
+MaxEmptyLinesToKeep: 1
+NamespaceIndentation: None
+ObjCSpaceAfterProperty: false
+ObjCSpaceBeforeProtocolList: true
+PointerAlignment: Left
+ReflowComments: false
+# SeparateDefinitionBlocks: Always   # Only support since clang-format 14
+SpaceAfterCStyleCast: false
+SpaceAfterLogicalNot: false
+SpaceAfterTemplateKeyword: true
+SpaceBeforeAssignmentOperators: true
+SpaceBeforeCpp11BracedList: false
+SpaceBeforeCtorInitializerColon: true
+SpaceBeforeInheritanceColon: true
+SpaceBeforeParens: ControlStatements
+SpaceBeforeRangeBasedForLoopColon: true
+SpaceBeforeSquareBrackets: false
+SpaceInEmptyParentheses: false
+SpacesBeforeTrailingComments: 2
+SpacesInAngles: Never
+SpacesInCStyleCastParentheses: false
+SpacesInContainerLiterals: false
+SpacesInParentheses: false
+SpacesInSquareBrackets: false
+Standard: c++20
+TabWidth: 2
+UseTab: Never
+===== ./.clang-tidy =====
+Checks: >
+  clang-analyzer-*,
+  cppcoreguidelines-*,
+  bugprone-*,
+  modernize-*,
+  performance-*,
+  readability-*,
+  google-*,
+  hicpp-*,
+  -llvm-include-order,
+  -readability-identifier-length,
+  -llvm-header-guard,
+  -readability-magic-numbers,
+  # ВКЛЮЧАЕМ trailing return type:
+  modernize-use-trailing-return-type,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -cppcoreguidelines-owning-memory,
+  -hicpp-no-assembler,
+  -modernize-avoid-c-arrays,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-vararg,
+  -hicpp-vararg,
+  -clang-analyzer-cplusplus.NewDelete,
+  -clang-analyzer-cplusplus.NewDeleteLeaks
+
+
+
+WarningsAsErrors: '*'
+HeaderFilterRegex: '.*'
+FormatStyle: none
+
+CheckOptions:
+  # --- ИМЕНОВАНИЕ ПО GOOGLE C++ STYLE ---
+  # Типы
+  - key: readability-identifier-naming.NamespaceCase
+    value: lower_case
+  - key: readability-identifier-naming.ClassCase
+    value: CamelCase
+  - key: readability-identifier-naming.StructCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumCase
+    value: CamelCase
+  - key: readability-identifier-naming.UnionCase
+    value: CamelCase
+  - key: readability-identifier-naming.TypeAliasCase
+    value: CamelCase
+  - key: readability-identifier-naming.TemplateParameterCase
+    value: CamelCase
+
+  # Функции/методы (MixedCase)
+  - key: readability-identifier-naming.FunctionCase
+    value: CamelCase
+  - key: readability-identifier-naming.MethodCase
+    value: CamelCase
+  - key: readability-identifier-naming.ClassMethodCase
+    value: CamelCase
+  - key: readability-identifier-naming.StaticMethodCase
+    value: CamelCase
+  - key: readability-identifier-naming.PrivateMethodCase
+    value: CamelCase
+  - key: readability-identifier-naming.ProtectedMethodCase
+    value: CamelCase
+
+  # Переменные (lower_case) + поля классов с подчёркиванием
+  - key: readability-identifier-naming.VariableCase
+    value: lower_case
+  - key: readability-identifier-naming.GlobalVariableCase
+    value: lower_case
+  - key: readability-identifier-naming.MemberCase
+    value: lower_case
+  - key: readability-identifier-naming.MemberSuffix
+    value: '_'
+  - key: readability-identifier-naming.PrivateMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.PrivateMemberSuffix
+    value: '_'
+  - key: readability-identifier-naming.ProtectedMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.ProtectedMemberSuffix
+    value: '_'
+  - key: readability-identifier-naming.ParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.LocalVariableCase
+    value: lower_case
+  - key: readability-identifier-naming.StaticVariableCase
+    value: lower_case
+  - key: readability-identifier-naming.StaticMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.StaticMemberSuffix
+    value: '_'
+
+  # Константы: kCamelCase (глобальные, член-константы, локальные, constexpr)
+  - key: readability-identifier-naming.GlobalConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.GlobalConstantPrefix
+    value: 'k'
+  - key: readability-identifier-naming.ConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.ConstantPrefix
+    value: 'k'
+  - key: readability-identifier-naming.MemberConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.MemberConstantPrefix
+    value: 'k'
+  - key: readability-identifier-naming.LocalConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.LocalConstantPrefix
+    value: 'k'
+  - key: readability-identifier-naming.ConstexprVariableCase
+    value: CamelCase
+  - key: readability-identifier-naming.ConstexprVariablePrefix
+    value: 'k'
+  - key: readability-identifier-naming.EnumConstantCase
+    value: CamelCase
+  - key: readability-identifier-naming.EnumConstantPrefix
+    value: 'k'
+
+  # Макросы (если вдруг нужны) — UPPER_CASE
+  - key: readability-identifier-naming.MacroDefinitionCase
+    value: UPPER_CASE
+
+  # Прочие настройки из твоего файла
+  - key: readability-const-return-type.WarnOnConstReturnType
+    value: 'true'
+  - key: readability-container-size-empty.IgnoreArray
+    value: 'true'
+  - key: cppcoreguidelines-init-variables.RequireInitialization
+    value: 'true'
+  - key: cppcoreguidelines-owning-memory.IgnoreClasses
+    value: 'QWidget, QLayout, QHBoxLayout, QVBoxLayout, QLineEdit, QPushButton, QCheckBox, QLabel, QPlainTextEdit'
+
+===== ./CMakeLists.txt =====
+cmake_minimum_required(VERSION 3.20)
+project(street_recon LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+
+# OpenCV (with contrib if available). CUDA modules are optional.
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3d)
+message(STATUS "OpenCV: ${OpenCV_VERSION}")
+
+
+# Ceres-Solver (for bundle adjustment)
+find_package(Ceres REQUIRED)
+message(STATUS "Ceres: ${Ceres_VERSION}")
+
+
+add_executable(two_view
+include/main_two_view.cc
+include/Intrinsics.cc
+include/Features.cc
+include/Matching.cc
+include/Pose.cc
+include/Triangulation.cc
+include/BA.cc
+include/Io.cc)
+
+
+target_include_directories(two_view PRIVATE include)
+target_link_libraries(two_view PRIVATE ${OpenCV_LIBS} Ceres::ceres)
+
+
+# If you want OpenMP for speed
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND)
+target_link_libraries(two_view PRIVATE OpenMP::OpenMP_CXX)
+endif()

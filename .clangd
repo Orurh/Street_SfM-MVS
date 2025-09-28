@@ -1,0 +1,18 @@
+CompileFlags:
+  Add: [
+    "-I/usr/include/x86_64-linux-gnu/qt6",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtCore",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtWidgets",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtGui",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtNetwork",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtOpenGL",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtOpenGLWidgets",
+    "-I/usr/include/x86_64-linux-gnu/qt6/QtTest",
+    "-I/usr/include/opencv4",
+    "-DQT_CORE_LIB",
+    "-DQT_WIDGETS_LIB",
+    "-DQT_GUI_LIB",
+    "-DQT_NETWORK_LIB",
+    "-DQT_OPENGL_LIB",
+    "-DQT_OPENGL_WIDGETS_LIB"
+  ]
